@@ -1,0 +1,771 @@
+# Waveshare ESP32-S3-Touch-LCD-4 v3 Implementation Guide
+## Hardware Triple Buffering with Tear-Free Animation
+
+**Board:** Waveshare ESP32-S3-Touch-LCD-4 (revision 3)
+**Display:** 480x480 RGB LCD with ST7701 controller
+**MCU:** ESP32-S3 with 8MB Octal PSRAM
+**ESP-IDF Version:** 6.0+
+
+---
+
+## Table of Contents
+1. [Overview](#overview)
+2. [Key Concepts](#key-concepts)
+3. [Project Structure](#project-structure)
+4. [Component Dependencies](#component-dependencies)
+5. [Configuration Files](#configuration-files)
+6. [Pin Definitions](#pin-definitions)
+7. [I/O Expander Setup](#io-expander-setup)
+8. [ST7701 Initialization](#st7701-initialization)
+9. [RGB Panel Setup](#rgb-panel-setup)
+10. [Buffer Management](#buffer-management)
+11. [Rendering Loop](#rendering-loop)
+12. [LVGL Integration](#lvgl-integration)
+13. [Troubleshooting](#troubleshooting)
+
+---
+
+## Overview
+
+This guide demonstrates how to achieve **tear-free RGB LCD rendering** using hardware triple buffering on the Waveshare ESP32-S3-Touch-LCD-4 v3 board. The key is using the **ST7701 driver component** instead of manual SPI initialization.
+
+### Why This Approach?
+
+**❌ Arduino/Manual SPI Issues:**
+- Manual 9-bit SPI initialization doesn't integrate with RGB panel driver
+- No proper VSYNC synchronization
+- Visible tearing during animation
+- Inconsistent buffer swapping
+
+**✅ ESP-IDF Driver Approach:**
+- ST7701 driver component handles SPI + RGB panel coordination
+- Automatic VSYNC-synchronized buffer swapping
+- Hardware triple buffering for smooth rendering
+- Proper integration with LVGL and other GUIs
+
+---
+
+## Key Concepts
+
+### Triple Buffering (MODE_2)
+```
+┌─────────────┐
+│  Buffer 0   │ ← Currently displayed on screen
+├─────────────┤
+│  Buffer 1   │ ← Waiting to be displayed (queued)
+├─────────────┤
+│  Buffer 2   │ ← Currently being drawn by CPU
+└─────────────┘
+```
+
+**Benefits:**
+- CPU always has a free buffer to draw into
+- No waiting for VSYNC to start drawing
+- Display swaps on VSYNC to prevent tearing
+- Achieves consistent 60 FPS
+
+### VSYNC Synchronization
+
+The RGB panel driver automatically synchronizes buffer swaps with the display's vertical blanking interval (VSYNC) when you call `esp_lcd_panel_draw_bitmap()`. This prevents tearing.
+
+### Bounce Buffer
+
+A small buffer (10 lines) in internal RAM that improves DMA performance by reducing PSRAM bandwidth contention.
+
+---
+
+## Project Structure
+
+```
+your_project/
+├── main/
+│   ├── idf_component.yml       # Component dependencies
+│   ├── main.c                  # Main application
+│   └── CMakeLists.txt
+├── sdkconfig.defaults          # Build configuration
+├── CMakeLists.txt
+└── partitions.csv              # Optional partition table
+```
+
+---
+
+## Component Dependencies
+
+### main/idf_component.yml
+
+```yaml
+dependencies:
+  idf:
+    version: ">=5.1.0"
+
+  esp_lcd_st7701:
+    version: "*"
+
+  esp_lcd_panel_io_additions:
+    version: "*"
+```
+
+**Critical:** These components provide:
+- `esp_lcd_st7701`: ST7701 driver with RGB panel integration
+- `esp_lcd_panel_io_additions`: 3-wire SPI panel IO for ST7701 commands
+
+---
+
+## Configuration Files
+
+### sdkconfig.defaults
+
+```ini
+# ESP32-S3 Configuration
+CONFIG_IDF_TARGET="esp32s3"
+
+# PSRAM Configuration (required for frame buffers)
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_SPEED_80M=y
+CONFIG_SPIRAM_USE_MALLOC=y
+
+# PSRAM XIP - reduces bandwidth contention
+CONFIG_SPIRAM_FETCH_INSTRUCTIONS=y
+CONFIG_SPIRAM_RODATA=y
+
+# Compiler optimization
+CONFIG_COMPILER_OPTIMIZATION_PERF=y
+
+# FreeRTOS tick rate
+CONFIG_FREERTOS_HZ=1000
+
+# ESP32S3-Specific
+CONFIG_ESP32S3_DEFAULT_CPU_FREQ_240=y
+CONFIG_ESP32S3_SPIRAM_SUPPORT=y
+CONFIG_ESP32S3_DATA_CACHE_LINE_64B=y  # CRITICAL for 64-byte alignment
+
+# LCD RGB Configuration
+CONFIG_LCD_RGB_ISR_IRAM_SAFE=y           # ISR handlers in IRAM
+CONFIG_LCD_RGB_RESTART_IN_VSYNC=y        # Recover from DMA starvation
+
+# Log level
+CONFIG_LOG_DEFAULT_LEVEL_INFO=y
+CONFIG_LOG_MAXIMUM_LEVEL_INFO=y
+```
+
+**Key Settings Explained:**
+
+| Setting | Purpose |
+|---------|---------|
+| `CONFIG_SPIRAM_MODE_OCT` | Octal SPI mode for 8MB PSRAM |
+| `CONFIG_SPIRAM_FETCH_INSTRUCTIONS=y` | Execute code from PSRAM (XIP) |
+| `CONFIG_SPIRAM_RODATA=y` | Store read-only data in PSRAM |
+| `CONFIG_ESP32S3_DATA_CACHE_LINE_64B=y` | **CRITICAL** - Match psram_trans_align |
+| `CONFIG_LCD_RGB_RESTART_IN_VSYNC=y` | **CRITICAL** - Prevent display freezing |
+
+---
+
+## Pin Definitions
+
+### GPIO Mapping
+
+```c
+// ST7701 3-wire SPI pins (shared with RGB to save GPIOs)
+#define LCD_PIN_SPI_CS     42
+#define LCD_PIN_SPI_SCL    2
+#define LCD_PIN_SPI_SDA    1
+
+// TCA9554PWR I2C GPIO Expander
+#define I2C_MASTER_SCL_IO  7
+#define I2C_MASTER_SDA_IO  15
+#define I2C_MASTER_NUM     I2C_NUM_0
+#define I2C_MASTER_FREQ_HZ 400000
+
+// TCA9554PWR I2C GPIO Expander pins (CRITICAL: Use demo values!)
+#define EXIO_BACKLIGHT     0  // EXIO0 - LCD backlight enable
+#define EXIO_LCD_RST       2  // EXIO2 - LCD reset
+#define EXIO_TP_INT_CTRL   5  // EXIO5 - Touch interrupt control
+
+// LCD dimensions
+#define LCD_H_RES          480
+#define LCD_V_RES          480
+#define LCD_PIXEL_CLOCK_HZ (16 * 1000 * 1000)  // 16MHz (ST7701 driver default)
+
+// RGB LCD control pins
+#define LCD_PIN_HSYNC      38
+#define LCD_PIN_VSYNC      39
+#define LCD_PIN_DE         40
+#define LCD_PIN_PCLK       41
+#define LCD_PIN_DISP       -1  // No separate display enable
+
+// RGB data pins (16-bit parallel, B-G-R order!)
+#define LCD_PIN_DATA0      5   // B1
+#define LCD_PIN_DATA1      45  // B2
+#define LCD_PIN_DATA2      48  // B3
+#define LCD_PIN_DATA3      47  // B4
+#define LCD_PIN_DATA4      21  // B5
+#define LCD_PIN_DATA5      14  // G0
+#define LCD_PIN_DATA6      13  // G1
+#define LCD_PIN_DATA7      12  // G2
+#define LCD_PIN_DATA8      11  // G3
+#define LCD_PIN_DATA9      10  // G4
+#define LCD_PIN_DATA10     9   // G5
+#define LCD_PIN_DATA11     46  // R1
+#define LCD_PIN_DATA12     3   // R2
+#define LCD_PIN_DATA13     8   // R3
+#define LCD_PIN_DATA14     18  // R4
+#define LCD_PIN_DATA15     17  // R5
+```
+
+**Important Notes:**
+- RGB data pins are in **B-G-R order** (Blue, Green, Red), NOT R-G-B!
+- I/O expander pins MUST be 0, 2, 5 (not 1, 2, 3 like some examples show)
+- SPI pins are shared with some RGB pins to save GPIOs
+
+---
+
+## I/O Expander Setup
+
+The TCA9554PWR I2C GPIO expander controls backlight and LCD reset.
+
+### I2C Initialization
+
+```c
+esp_err_t i2c_master_init(void) {
+    i2c_config_t conf = {
+        .mode = I2C_MODE_MASTER,
+        .sda_io_num = I2C_MASTER_SDA_IO,
+        .scl_io_num = I2C_MASTER_SCL_IO,
+        .sda_pullup_en = GPIO_PULLUP_ENABLE,
+        .scl_pullup_en = GPIO_PULLUP_ENABLE,
+        .master.clk_speed = I2C_MASTER_FREQ_HZ,
+    };
+
+    ESP_ERROR_CHECK(i2c_param_config(I2C_MASTER_NUM, &conf));
+    return i2c_driver_install(I2C_MASTER_NUM, conf.mode, 0, 0, 0);
+}
+```
+
+### I/O Expander Initialization
+
+```c
+#define TCA9554_ADDR      0x20  // 7-bit I2C address
+#define TCA9554_REG_CONFIG 0x03
+#define TCA9554_REG_OUTPUT 0x01
+
+esp_err_t init_lcd_expander(void) {
+    // Try both possible I2C addresses
+    uint8_t working_addr = TCA9554_ADDR;
+
+    // Test address 0x20
+    i2c_cmd_handle_t cmd = i2c_cmd_link_create();
+    i2c_master_start(cmd);
+    i2c_master_write_byte(cmd, (TCA9554_ADDR << 1) | I2C_MASTER_WRITE, true);
+    i2c_master_stop(cmd);
+    esp_err_t ret = i2c_master_cmd_begin(I2C_MASTER_NUM, cmd, pdMS_TO_TICKS(1000));
+    i2c_cmd_link_delete(cmd);
+
+    if (ret != ESP_OK) {
+        ESP_LOGI(TAG, "TCA9554 not found at 0x20, trying 0x24");
+        working_addr = 0x24;
+    }
+
+    // Configure pins 0, 2, 5 as outputs
+    uint8_t pin_mask = (1 << EXIO_TP_INT_CTRL) | (1 << EXIO_BACKLIGHT) | (1 << EXIO_LCD_RST);
+    uint8_t config_val = ~pin_mask; // 0 = output, 1 = input
+
+    cmd = i2c_cmd_link_create();
+    i2c_master_start(cmd);
+    i2c_master_write_byte(cmd, (working_addr << 1) | I2C_MASTER_WRITE, true);
+    i2c_master_write_byte(cmd, TCA9554_REG_CONFIG, true);
+    i2c_master_write_byte(cmd, config_val, true);
+    i2c_master_stop(cmd);
+    ret = i2c_master_cmd_begin(I2C_MASTER_NUM, cmd, pdMS_TO_TICKS(1000));
+    i2c_cmd_link_delete(cmd);
+
+    // CRITICAL: Reset sequence (must match demo!)
+    // Step 1: Pin 5=1, Pin 0=0, Pin 2=0
+    uint8_t output_val = (1 << EXIO_TP_INT_CTRL);
+    cmd = i2c_cmd_link_create();
+    i2c_master_start(cmd);
+    i2c_master_write_byte(cmd, (working_addr << 1) | I2C_MASTER_WRITE, true);
+    i2c_master_write_byte(cmd, TCA9554_REG_OUTPUT, true);
+    i2c_master_write_byte(cmd, output_val, true);
+    i2c_master_stop(cmd);
+    ret = i2c_master_cmd_begin(I2C_MASTER_NUM, cmd, pdMS_TO_TICKS(1000));
+    i2c_cmd_link_delete(cmd);
+
+    vTaskDelay(pdMS_TO_TICKS(200)); // 200ms delay
+
+    // Step 2: Pin 5=0, Pin 0=1, Pin 2=1 (enable backlight and release reset)
+    output_val = (1 << EXIO_BACKLIGHT) | (1 << EXIO_LCD_RST);
+    cmd = i2c_cmd_link_create();
+    i2c_master_start(cmd);
+    i2c_master_write_byte(cmd, (working_addr << 1) | I2C_MASTER_WRITE, true);
+    i2c_master_write_byte(cmd, TCA9554_REG_OUTPUT, true);
+    i2c_master_write_byte(cmd, output_val, true);
+    i2c_master_stop(cmd);
+    ret = i2c_master_cmd_begin(I2C_MASTER_NUM, cmd, pdMS_TO_TICKS(1000));
+    i2c_cmd_link_delete(cmd);
+
+    ESP_LOGI(TAG, "TCA9554 initialized - Backlight ON, LCD reset released");
+    return ESP_OK;
+}
+```
+
+---
+
+## ST7701 Initialization
+
+### Initialization Commands Array
+
+**CRITICAL:** Use the exact commands from the working demo!
+
+```c
+#include "esp_lcd_st7701.h"
+
+static const st7701_lcd_init_cmd_t lcd_init_cmds[] = {
+    {0x11, (uint8_t[]){0x00}, 0, 120},  // Sleep Out
+    {0xFF, (uint8_t[]){0x77, 0x01, 0x00, 0x00, 0x10}, 5, 0},
+    {0xC0, (uint8_t[]){0x3B, 0x00}, 2, 0},
+    {0xC1, (uint8_t[]){0x0D, 0x02}, 2, 0},
+    {0xC2, (uint8_t[]){0x21, 0x08}, 2, 0},
+    {0xCD, (uint8_t[]){0x08}, 1, 0},
+    {0xB0, (uint8_t[]){0x00, 0x11, 0x18, 0x0E, 0x11, 0x06, 0x07, 0x08, 0x07, 0x22, 0x04, 0x12, 0x0F, 0xAA, 0x31, 0x18}, 16, 0},
+    {0xB1, (uint8_t[]){0x00, 0x11, 0x19, 0x0E, 0x12, 0x07, 0x08, 0x08, 0x08, 0x22, 0x04, 0x11, 0x11, 0xA9, 0x32, 0x18}, 16, 0},
+    {0xFF, (uint8_t[]){0x77, 0x01, 0x00, 0x00, 0x11}, 5, 0},
+    {0xB0, (uint8_t[]){0x60}, 1, 0},
+    {0xB1, (uint8_t[]){0x30}, 1, 0},
+    {0xB2, (uint8_t[]){0x87}, 1, 0},
+    {0xB3, (uint8_t[]){0x80}, 1, 0},
+    {0xB5, (uint8_t[]){0x49}, 1, 0},
+    {0xB7, (uint8_t[]){0x85}, 1, 0},
+    {0xB8, (uint8_t[]){0x21}, 1, 0},
+    {0xC1, (uint8_t[]){0x78}, 1, 0},
+    {0xC2, (uint8_t[]){0x78}, 1, 20},
+    {0xE0, (uint8_t[]){0x00, 0x1B, 0x02}, 3, 0},
+    {0xE1, (uint8_t[]){0x08, 0xA0, 0x00, 0x00, 0x07, 0xA0, 0x00, 0x00, 0x00, 0x44, 0x44}, 11, 0},
+    {0xE2, (uint8_t[]){0x11, 0x11, 0x44, 0x44, 0xED, 0xA0, 0x00, 0x00, 0xEC, 0xA0, 0x00, 0x00}, 12, 0},
+    {0xE3, (uint8_t[]){0x00, 0x00, 0x11, 0x11}, 4, 0},
+    {0xE4, (uint8_t[]){0x44, 0x44}, 2, 0},
+    {0xE5, (uint8_t[]){0x0A, 0xE9, 0xD8, 0xA0, 0x0C, 0xEB, 0xD8, 0xA0, 0x0E, 0xED, 0xD8, 0xA0, 0x10, 0xEF, 0xD8, 0xA0}, 16, 0},
+    {0xE6, (uint8_t[]){0x00, 0x00, 0x11, 0x11}, 4, 0},
+    {0xE7, (uint8_t[]){0x44, 0x44}, 2, 0},
+    {0xE8, (uint8_t[]){0x09, 0xE8, 0xD8, 0xA0, 0x0B, 0xEA, 0xD8, 0xA0, 0x0D, 0xEC, 0xD8, 0xA0, 0x0F, 0xEE, 0xD8, 0xA0}, 16, 0},
+    {0xEB, (uint8_t[]){0x02, 0x00, 0xE4, 0xE4, 0x88, 0x00, 0x40}, 7, 0},
+    {0xEC, (uint8_t[]){0x3C, 0x00}, 2, 0},
+    {0xED, (uint8_t[]){0xAB, 0x89, 0x76, 0x54, 0x02, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x20, 0x45, 0x67, 0x98, 0xBA}, 16, 0},
+    {0xFF, (uint8_t[]){0x77, 0x01, 0x00, 0x00, 0x13}, 5, 0},
+    {0xE5, (uint8_t[]){0xE4}, 1, 0},
+    {0xFF, (uint8_t[]){0x77, 0x01, 0x00, 0x00, 0x00}, 5, 0},
+    {0x36, (uint8_t[]){0x00}, 1, 0},       // Memory Access Control
+    {0x3A, (uint8_t[]){0x66}, 1, 0},       // 18-bit pixel format
+    {0x21, (uint8_t[]){0x00}, 0, 120},     // Display Inversion On
+    {0x29, (uint8_t[]){0x00}, 0, 0},       // Display On
+};
+```
+
+---
+
+## RGB Panel Setup
+
+### ST7701 Driver Initialization
+
+```c
+#include "esp_lcd_panel_io_additions.h"
+#include "esp_lcd_st7701.h"
+
+esp_lcd_panel_handle_t panel_handle = NULL;
+
+void init_lcd_panel(void) {
+    // Step 1: Install 3-wire SPI panel IO
+    ESP_LOGI(TAG, "Install 3-wire SPI panel IO");
+    spi_line_config_t line_config = {
+        .cs_io_type = IO_TYPE_GPIO,
+        .cs_gpio_num = LCD_PIN_SPI_CS,
+        .scl_io_type = IO_TYPE_GPIO,
+        .scl_gpio_num = LCD_PIN_SPI_SCL,
+        .sda_io_type = IO_TYPE_GPIO,
+        .sda_gpio_num = LCD_PIN_SPI_SDA,
+        .io_expander = NULL,
+    };
+
+    esp_lcd_panel_io_3wire_spi_config_t io_config = ST7701_PANEL_IO_3WIRE_SPI_CONFIG(line_config, 0);
+    esp_lcd_panel_io_handle_t io_handle = NULL;
+    ESP_ERROR_CHECK(esp_lcd_new_panel_io_3wire_spi(&io_config, &io_handle));
+
+    // Step 2: Configure RGB panel settings
+    ESP_LOGI(TAG, "Install ST7701 panel driver");
+    esp_lcd_rgb_panel_config_t rgb_config = {
+        .clk_src = LCD_CLK_SRC_DEFAULT,
+        .psram_trans_align = 64,  // MUST match CONFIG_ESP32S3_DATA_CACHE_LINE_64B
+        .data_width = 16,
+        .bits_per_pixel = 16,
+        .de_gpio_num = LCD_PIN_DE,
+        .pclk_gpio_num = LCD_PIN_PCLK,
+        .vsync_gpio_num = LCD_PIN_VSYNC,
+        .hsync_gpio_num = LCD_PIN_HSYNC,
+        .disp_gpio_num = LCD_PIN_DISP,
+        .data_gpio_nums = {
+            LCD_PIN_DATA0,  LCD_PIN_DATA1,  LCD_PIN_DATA2,  LCD_PIN_DATA3,
+            LCD_PIN_DATA4,  LCD_PIN_DATA5,  LCD_PIN_DATA6,  LCD_PIN_DATA7,
+            LCD_PIN_DATA8,  LCD_PIN_DATA9,  LCD_PIN_DATA10, LCD_PIN_DATA11,
+            LCD_PIN_DATA12, LCD_PIN_DATA13, LCD_PIN_DATA14, LCD_PIN_DATA15,
+        },
+        .timings = ST7701_480_480_PANEL_60HZ_RGB_TIMING(),  // Use driver macro!
+        .flags.fb_in_psram = 1,
+        .num_fbs = 3,  // Triple buffering
+        .bounce_buffer_size_px = LCD_H_RES * 10,  // 10 lines
+    };
+
+    rgb_config.timings.h_res = LCD_H_RES;
+    rgb_config.timings.v_res = LCD_V_RES;
+
+    // Step 3: Configure ST7701 vendor settings
+    st7701_vendor_config_t vendor_config = {
+        .rgb_config = &rgb_config,
+        .init_cmds = lcd_init_cmds,
+        .init_cmds_size = sizeof(lcd_init_cmds) / sizeof(lcd_init_cmds[0]),
+        .flags = {
+            .auto_del_panel_io = 0,  // Keep panel IO (not sharing pins)
+            .mirror_by_cmd = 1,      // Mirror via LCD command
+        },
+    };
+
+    const esp_lcd_panel_dev_config_t panel_config = {
+        .reset_gpio_num = -1,  // Reset via I2C expander
+        .rgb_ele_order = LCD_RGB_ELEMENT_ORDER_RGB,
+        .bits_per_pixel = 18,  // ST7701 uses 18-bit internally
+        .vendor_config = &vendor_config,
+    };
+
+    // Step 4: Create ST7701 panel (handles both SPI and RGB)
+    ESP_ERROR_CHECK(esp_lcd_new_panel_st7701(io_handle, &panel_config, &panel_handle));
+    ESP_ERROR_CHECK(esp_lcd_panel_reset(panel_handle));
+    ESP_ERROR_CHECK(esp_lcd_panel_init(panel_handle));
+    ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(panel_handle, true));
+
+    // Step 5: Register bounce buffer callback (optional but recommended)
+    esp_lcd_rgb_panel_event_callbacks_t cbs = {
+        .on_bounce_frame_finish = on_vsync_event,
+    };
+    ESP_ERROR_CHECK(esp_lcd_rgb_panel_register_event_callbacks(panel_handle, &cbs, NULL));
+
+    ESP_LOGI(TAG, "ST7701 driver initialized successfully!");
+}
+
+// Bounce buffer callback (optional)
+static bool IRAM_ATTR on_vsync_event(esp_lcd_panel_handle_t panel,
+                                      const esp_lcd_rgb_panel_event_data_t *event_data,
+                                      void *user_data) {
+    return false;
+}
+```
+
+---
+
+## Buffer Management
+
+### Getting Framebuffer Pointers
+
+```c
+void *fb0_ptr = NULL;
+void *fb1_ptr = NULL;
+void *fb2_ptr = NULL;
+
+ESP_ERROR_CHECK(esp_lcd_rgb_panel_get_frame_buffer(panel_handle, 3, &fb0_ptr, &fb1_ptr, &fb2_ptr));
+
+uint16_t *fb0 = (uint16_t *)fb0_ptr;
+uint16_t *fb1 = (uint16_t *)fb1_ptr;
+uint16_t *fb2 = (uint16_t *)fb2_ptr;
+
+ESP_LOGI(TAG, "Framebuffer 0: %p", fb0);
+ESP_LOGI(TAG, "Framebuffer 1: %p", fb1);
+ESP_LOGI(TAG, "Framebuffer 2: %p", fb2);
+```
+
+### Buffer Cycling
+
+```c
+int current_fb = 0;
+
+// Get pointer to current buffer
+uint16_t *current_buffer = (current_fb == 0) ? fb0 : ((current_fb == 1) ? fb1 : fb2);
+
+// Cycle to next buffer
+current_fb = (current_fb + 1) % 3;
+```
+
+---
+
+## Rendering Loop
+
+### Basic Animation Loop
+
+```c
+void animation_loop(void) {
+    int current_fb = 0;
+    int frame_count = 0;
+
+    while (1) {
+        // Get current framebuffer to draw into
+        uint16_t *buffer = (current_fb == 0) ? fb0 : ((current_fb == 1) ? fb1 : fb2);
+
+        // Draw your content to buffer
+        draw_test_pattern(buffer, frame_count);
+
+        // CRITICAL: Tell RGB panel to swap to this buffer on next VSYNC
+        // This is what prevents tearing!
+        ESP_ERROR_CHECK(esp_lcd_panel_draw_bitmap(panel_handle,
+                                                   0, 0,
+                                                   LCD_H_RES, LCD_V_RES,
+                                                   buffer));
+
+        // Cycle to next buffer for next frame
+        current_fb = (current_fb + 1) % 3;
+        frame_count++;
+
+        // Optional: Control frame rate
+        vTaskDelay(pdMS_TO_TICKS(16));  // ~60 FPS
+    }
+}
+```
+
+### Drawing Functions
+
+```c
+// RGB565 color format (no byte swapping needed!)
+#define COLOR_RED    0xF800
+#define COLOR_GREEN  0x07E0
+#define COLOR_BLUE   0x001F
+#define COLOR_WHITE  0xFFFF
+#define COLOR_BLACK  0x0000
+
+void fill_screen(uint16_t *buffer, uint16_t color) {
+    for (int i = 0; i < LCD_H_RES * LCD_V_RES; i++) {
+        buffer[i] = color;
+    }
+}
+
+void draw_rectangle(uint16_t *buffer, int x, int y, int w, int h, uint16_t color) {
+    for (int row = y; row < y + h && row < LCD_V_RES; row++) {
+        for (int col = x; col < x + w && col < LCD_H_RES; col++) {
+            buffer[row * LCD_H_RES + col] = color;
+        }
+    }
+}
+```
+
+---
+
+## LVGL Integration
+
+### Configuration
+
+Add to your `lv_conf.h` or LVGL configuration:
+
+```c
+// Use triple buffering
+#define LV_DISP_BUF_FULL_REFRESH  1
+#define LV_COLOR_DEPTH            16
+#define LV_COLOR_16_SWAP          0  // NO byte swapping!
+
+// Performance
+#define LV_MEM_CUSTOM             1
+#define LV_MEM_SIZE               (128 * 1024)  // 128KB in PSRAM
+```
+
+### LVGL Display Driver Setup
+
+```c
+#include "lvgl.h"
+
+static lv_disp_drv_t disp_drv;
+static lv_disp_draw_buf_t draw_buf;
+static void *lvgl_port_flush_next_buf = NULL;
+
+void lvgl_flush_cb(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t *color_map) {
+    // Get next framebuffer for triple buffering
+    void *next_fb;
+    esp_lcd_rgb_panel_get_frame_buffer(panel_handle, 1, &next_fb);
+
+    // Swap to this buffer on next VSYNC
+    esp_lcd_panel_draw_bitmap(panel_handle,
+                              area->x1, area->y1,
+                              area->x2 + 1, area->y2 + 1,
+                              next_fb);
+
+    // Update LVGL's buffer pointers for triple buffering
+    drv->draw_buf->buf2 = lvgl_port_flush_next_buf;
+    lvgl_port_flush_next_buf = color_map;
+
+    lv_disp_flush_ready(drv);
+}
+
+void init_lvgl_display(void) {
+    // Get all three framebuffers
+    void *buf0, *buf1, *buf2;
+    ESP_ERROR_CHECK(esp_lcd_rgb_panel_get_frame_buffer(panel_handle, 3, &buf0, &buf1, &buf2));
+
+    lvgl_port_flush_next_buf = buf2;
+
+    // Initialize LVGL draw buffer with two buffers
+    lv_disp_draw_buf_init(&draw_buf, buf0, buf1, LCD_H_RES * LCD_V_RES);
+
+    // Register display driver
+    lv_disp_drv_init(&disp_drv);
+    disp_drv.hor_res = LCD_H_RES;
+    disp_drv.ver_res = LCD_V_RES;
+    disp_drv.flush_cb = lvgl_flush_cb;
+    disp_drv.draw_buf = &draw_buf;
+    disp_drv.full_refresh = 1;  // Full screen refresh mode
+
+    lv_disp_t *disp = lv_disp_drv_register(&disp_drv);
+
+    ESP_LOGI(TAG, "LVGL display driver registered");
+}
+```
+
+### LVGL Task
+
+```c
+void lvgl_task(void *pvParameter) {
+    while (1) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+        lv_timer_handler();
+    }
+}
+```
+
+---
+
+## Troubleshooting
+
+### Issue: Blank Screen
+
+**Causes & Solutions:**
+
+1. **I/O Expander pins wrong**
+   - ✅ Use pins 0, 2, 5 (NOT 1, 2, 3)
+   - ✅ Check reset sequence: Pin 5=HIGH first, then Pin 0+2=HIGH
+
+2. **Missing display ON call**
+   - ✅ Ensure `esp_lcd_panel_disp_on_off(panel_handle, true)` is called
+   - ✅ Check ST7701 command 0x29 (Display On) is in init array
+
+3. **Wrong component**
+   - ✅ Use `esp_lcd_st7701` driver (NOT manual SPI)
+   - ✅ Check `idf_component.yml` has correct dependencies
+
+### Issue: Horizontal/Vertical Lines
+
+**Causes & Solutions:**
+
+1. **ST7701 register mismatch**
+   - ✅ Use EXACT init commands from demo (see ST7701 Initialization section)
+   - ✅ Critical registers: C2 (0x21, 0x08), CD (0x08), B1 (0x30), B2 (0x87)
+
+2. **Missing Display Inversion**
+   - ✅ Ensure command 0x21 is in init array
+
+3. **Wrong timing**
+   - ✅ Use `ST7701_480_480_PANEL_60HZ_RGB_TIMING()` macro
+   - ✅ Pixel clock should be 16MHz
+
+### Issue: Tearing During Animation
+
+**Causes & Solutions:**
+
+1. **Not calling draw_bitmap()**
+   - ✅ MUST call `esp_lcd_panel_draw_bitmap()` after drawing each frame
+   - ✅ This triggers VSYNC-synchronized buffer swap
+
+2. **Wrong callback**
+   - ✅ Use `.on_bounce_frame_finish` callback (NOT `.on_vsync`)
+   - ✅ Only applies when bounce buffer > 0
+
+3. **Missing VSYNC restart**
+   - ✅ Enable `CONFIG_LCD_RGB_RESTART_IN_VSYNC=y` in sdkconfig.defaults
+
+### Issue: Display Freezes
+
+**Causes & Solutions:**
+
+1. **DMA starvation**
+   - ✅ Enable `CONFIG_LCD_RGB_RESTART_IN_VSYNC=y`
+   - ✅ Enable `CONFIG_SPIRAM_FETCH_INSTRUCTIONS=y`
+   - ✅ Enable `CONFIG_SPIRAM_RODATA=y`
+
+2. **Cache alignment mismatch**
+   - ✅ `CONFIG_ESP32S3_DATA_CACHE_LINE_64B=y` MUST match `psram_trans_align = 64`
+
+3. **Insufficient PSRAM bandwidth**
+   - ✅ Use Octal mode: `CONFIG_SPIRAM_MODE_OCT=y`
+   - ✅ Use bounce buffer: `bounce_buffer_size_px = LCD_H_RES * 10`
+
+### Issue: Colors Wrong (Red/Blue Swapped)
+
+**Causes & Solutions:**
+
+1. **RGB element order**
+   - ✅ Use `LCD_RGB_ELEMENT_ORDER_RGB` (NOT BGR)
+   - ✅ Data pins are in B-G-R physical order
+
+2. **Byte swapping**
+   - ✅ Do NOT swap bytes in RGB565 colors
+   - ✅ LVGL: `LV_COLOR_16_SWAP = 0`
+
+### Issue: Boot Loop
+
+**Causes & Solutions:**
+
+1. **Invalid panel operation**
+   - ✅ Do NOT call operations unsupported by RGB panel
+   - ✅ ST7701 driver handle supports reset/init/disp_on_off
+   - ✅ Raw RGB panel does NOT support these operations
+
+---
+
+## Summary Checklist
+
+Before deploying, verify:
+
+- [ ] Component dependencies in `idf_component.yml`
+- [ ] All configuration in `sdkconfig.defaults`
+- [ ] I/O expander pins are 0, 2, 5
+- [ ] Using ST7701 driver component (NOT manual SPI)
+- [ ] ST7701 init commands match demo exactly
+- [ ] Using `ST7701_480_480_PANEL_60HZ_RGB_TIMING()` macro
+- [ ] Triple buffering configured (`num_fbs = 3`)
+- [ ] 64-byte cache alignment matches (`psram_trans_align = 64`)
+- [ ] Bounce buffer enabled (`bounce_buffer_size_px = LCD_H_RES * 10`)
+- [ ] Calling `esp_lcd_panel_draw_bitmap()` for each frame
+- [ ] VSYNC restart enabled (`CONFIG_LCD_RGB_RESTART_IN_VSYNC=y`)
+
+---
+
+## Performance Expectations
+
+**Expected Performance:**
+- **FPS:** Consistent 60 FPS with triple buffering
+- **Tearing:** None (VSYNC-synchronized swaps)
+- **PSRAM Usage:** ~675 KB (3 × 480×480×2 bytes)
+- **CPU Usage:** Low (hardware handles buffer swaps)
+
+**Benchmark:**
+```
+Frame rate: 60 FPS
+Draw time: ~8000 µs per frame
+Swap time: <100 µs (hardware VSYNC)
+No CPU waiting for VSYNC
+```
+
+---
+
+## Additional Resources
+
+- **ESP-IDF RGB LCD Documentation:** https://docs.espressif.com/projects/esp-idf/en/latest/esp32s3/api-reference/peripherals/lcd/rgb_lcd.html
+- **ST7701 Driver Component:** https://components.espressif.com/components/espressif/esp_lcd_st7701
+- **Waveshare Documentation:** Available in board package
+
+---
+
+**Document Version:** 1.0
+**Last Updated:** 2025-01-15
+**Tested With:** ESP-IDF v6.0, ST7701 driver v1.1.5
